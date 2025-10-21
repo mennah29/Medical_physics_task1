@@ -1,0 +1,369 @@
+#include <SoftwareSerial.h>
+
+// ===== Bluetooth Module (HC-05) =====
+// RX (Bluetooth) → Pin 2 (Arduino)
+// TX (Bluetooth) → Pin 3 (Arduino) ⚠️ استخدم مقاومات voltage divider
+SoftwareSerial bluetooth(2, 3); // RX=2, TX=3
+
+// ===== Ultrasonic Sensors =====
+const int trigPinLeft = 10; 
+const int echoPinLeft = 11; 
+const int trigPinRight = 8; 
+const int echoPinRight = 7; 
+
+// ===== LEDs (تم تغيير البنات) =====
+const int redLED = 4;      // تم التغيير من Pin 3
+const int yellowLED = 5;   // نفس البن
+const int greenLED = 6;    // نفس البن
+const int blueLED = 9;     // PWM pin - نفس البن
+
+// ===== Variables =====
+long durationLeft, durationRight; 
+float distanceLeft, distanceRight; 
+float prevAvgDistance = 0;
+unsigned long lastGestureTime = 0;
+
+// ===== Thresholds =====
+const float THRESHOLD = 30.0;        // أقصى مسافة للكشف (سم)
+const float BLUE_MIN = 10.0;         // أقل مسافة لتشغيل الأزرق
+const float BLUE_MAX = 25.0;         // أعلى مسافة لتشغيل الأزرق
+const float SWIPE_SPEED = 5.0;       // سرعة السوايب cm/reading
+const unsigned long GESTURE_COOLDOWN = 500; // مللي ثانية بين الإيماءات
+
+// ===== Gesture States =====
+String currentGesture = "NONE";
+String previousGesture = "NONE";
+
+// ===== Setup Function =====
+void setup() { 
+  // Initialize Serial Communications
+  Serial.begin(9600);      // للكمبيوتر
+  bluetooth.begin(9600);   // للبلوتوث HC-05 (Default baud rate)
+  
+  // Configure Ultrasonic Sensors
+  pinMode(trigPinLeft, OUTPUT); 
+  pinMode(echoPinLeft, INPUT); 
+  pinMode(trigPinRight, OUTPUT); 
+  pinMode(echoPinRight, INPUT); 
+
+  // Configure LEDs
+  pinMode(redLED, OUTPUT); 
+  pinMode(yellowLED, OUTPUT); 
+  pinMode(greenLED, OUTPUT); 
+  pinMode(blueLED, OUTPUT); 
+
+  // Startup Messages
+  Serial.println("╔════════════════════════════════════╗");
+  Serial.println("║  Hand Gesture Recognition System  ║");
+  Serial.println("║     Arduino + HC-05 Bluetooth     ║");
+  Serial.println("╚════════════════════════════════════╝");
+  Serial.println();
+  Serial.println("✓ Serial Monitor: Ready (9600 baud)");
+  Serial.println("✓ Bluetooth HC-05: Ready (9600 baud)");
+  Serial.println("✓ Sensors: Initialized");
+  Serial.println("✓ LEDs: Initialized");
+  Serial.println();
+  Serial.println("Waiting for Bluetooth connection...");
+  Serial.println("═══════════════════════════════════════\n");
+  
+  // Send startup message to Bluetooth
+  bluetooth.println("SYSTEM:READY");
+  bluetooth.println("DEVICE:HC-05");
+  bluetooth.println("BAUD:9600");
+  
+  // LED Startup Animation
+  startupSequence();
+} 
+
+// ===== Startup LED Animation =====
+void startupSequence() {
+  // تشغيل LEDs واحدة تلو الأخرى
+  digitalWrite(redLED, HIGH);
+  delay(150);
+  digitalWrite(yellowLED, HIGH);
+  delay(150);
+  digitalWrite(greenLED, HIGH);
+  delay(150);
+  digitalWrite(blueLED, HIGH);
+  delay(150);
+  
+  // إطفاء الكل
+  digitalWrite(redLED, LOW);
+  digitalWrite(yellowLED, LOW);
+  digitalWrite(greenLED, LOW);
+  digitalWrite(blueLED, LOW);
+  delay(200);
+  
+  // فلاش سريع
+  for (int i = 0; i < 3; i++) {
+    digitalWrite(greenLED, HIGH);
+    delay(100);
+    digitalWrite(greenLED, LOW);
+    delay(100);
+  }
+}
+
+// ===== Get Distance from Ultrasonic Sensor =====
+float getDistance(int trigPin, int echoPin) { 
+  digitalWrite(trigPin, LOW); 
+  delayMicroseconds(2); 
+  digitalWrite(trigPin, HIGH); 
+  delayMicroseconds(10); 
+  digitalWrite(trigPin, LOW); 
+  
+  long duration = pulseIn(echoPin, HIGH, 30000); 
+  if (duration == 0) return 999; // خارج النطاق
+  return duration * 0.034 / 2;   // تحويل لسنتيمتر
+} 
+
+// ===== Map Distance to PWM Value =====
+int mapDistanceToPWM(float distance) { 
+  distance = constrain(distance, 0, THRESHOLD); 
+  return map(distance, 0, THRESHOLD, 255, 0); // أقرب = أكثر سطوع
+} 
+
+// ===== Blue LED PWM (في نطاق محدد) =====
+int bluePWM(float distance) { 
+  if (distance < BLUE_MIN || distance > BLUE_MAX) return 0;
+  return map(distance, BLUE_MIN, BLUE_MAX, 50, 255);
+} 
+
+// ===== Detect Gesture Type =====
+void detectGesture(float avgDistance, float distLeft, float distRight) {
+  unsigned long currentTime = millis();
+  
+  // التحقق من Cooldown Period
+  if (currentTime - lastGestureTime < GESTURE_COOLDOWN) {
+    return;
+  }
+  
+  // لا يوجد جسم قريب
+  if (distLeft > THRESHOLD && distRight > THRESHOLD) { 
+    if (currentGesture != "NONE") {
+      currentGesture = "NONE";
+      sendGesture("NONE", 0);
+    }
+    return;
+  }
+  
+  // حساب سرعة الحركة
+  float distanceChange = abs(avgDistance - prevAvgDistance);
+  
+  // كشف السوايب (حركة سريعة)
+  if (distanceChange > SWIPE_SPEED && avgDistance < THRESHOLD) {
+    if (avgDistance < prevAvgDistance) {
+      currentGesture = "SWIPE_CLOSER";
+      sendGesture("SWIPE_CLOSER", avgDistance);
+      blinkLED(greenLED);
+      lastGestureTime = currentTime;
+    } else {
+      currentGesture = "SWIPE_AWAY";
+      sendGesture("SWIPE_AWAY", avgDistance);
+      blinkLED(redLED);
+      lastGestureTime = currentTime;
+    }
+  }
+  // كشف الاتجاه (يمين/يسار)
+  else if (abs(distLeft - distRight) > 5) { 
+    if (distLeft < distRight) { 
+      if (currentGesture != "MOVE_LEFT") {
+        currentGesture = "MOVE_LEFT";
+        sendGesture("MOVE_LEFT", avgDistance);
+        blinkLED(yellowLED);
+        lastGestureTime = currentTime;
+      }
+    } else { 
+      if (currentGesture != "MOVE_RIGHT") {
+        currentGesture = "MOVE_RIGHT";
+        sendGesture("MOVE_RIGHT", avgDistance);
+        blinkLED(yellowLED);
+        lastGestureTime = currentTime;
+      }
+    } 
+  } 
+  // كشف الثبات (Hold)
+  else if (abs(distLeft - distRight) < 3 && avgDistance < THRESHOLD) { 
+    if (previousGesture != "HOLD") {
+      currentGesture = "HOLD";
+      sendGesture("HOLD", avgDistance);
+      lastGestureTime = currentTime;
+    }
+  }
+  
+  prevAvgDistance = avgDistance;
+  previousGesture = currentGesture;
+}
+
+// ===== Send Gesture Data =====
+void sendGesture(String gesture, float distance) {
+  // إرسال للـ Serial Monitor
+  Serial.print("┌─────────────────────────────────┐\n");
+  Serial.print("│ 👋 GESTURE: ");
+  Serial.print(gesture);
+  
+  // إضافة مسافات للتنسيق
+  int spaces = 19 - gesture.length();
+  for (int i = 0; i < spaces; i++) Serial.print(" ");
+  Serial.println("│");
+  
+  Serial.print("│ 📏 Distance: ");
+  Serial.print(distance, 1);
+  Serial.print(" cm");
+  
+  spaces = 16 - String(distance, 1).length();
+  for (int i = 0; i < spaces; i++) Serial.print(" ");
+  Serial.println("│");
+  Serial.println("└─────────────────────────────────┘\n");
+  
+  // إرسال للبلوتوث (تنسيق منظم)
+  bluetooth.print("GESTURE:");
+  bluetooth.print(gesture);
+  bluetooth.print(",DIST:");
+  bluetooth.println(distance, 1);
+  
+  // إرسال بيانات إضافية
+  bluetooth.print("L:");
+  bluetooth.print(distanceLeft, 1);
+  bluetooth.print(",R:");
+  bluetooth.print(distanceRight, 1);
+  bluetooth.print(",G:");
+  bluetooth.println(gesture);
+}
+
+// ===== Blink LED =====
+void blinkLED(int ledPin) {
+  digitalWrite(ledPin, HIGH);
+  delay(100);
+  digitalWrite(ledPin, LOW);
+}
+
+// ===== Update LED Brightness =====
+void updateLEDs(float avgDistance) {
+  int pwmValue = mapDistanceToPWM(avgDistance);
+  
+  // التحكم في RGB LEDs حسب المسافة
+  analogWrite(redLED, pwmValue);
+  analogWrite(yellowLED, pwmValue);
+  analogWrite(greenLED, pwmValue);
+  analogWrite(blueLED, bluePWM(avgDistance)); // الأزرق في نطاق خاص
+}
+
+// ===== Handle Bluetooth Commands =====
+void handleBluetoothCommands() {
+  if (bluetooth.available()) {
+    String command = bluetooth.readStringUntil('\n');
+    command.trim();
+    
+    Serial.print("📱 Received Command: ");
+    Serial.println(command);
+    
+    // أمر طلب الحالة
+    if (command == "STATUS") {
+      bluetooth.print("STATUS:OK,");
+      bluetooth.print("L:");
+      bluetooth.print(distanceLeft, 1);
+      bluetooth.print(",R:");
+      bluetooth.print(distanceRight, 1);
+      bluetooth.print(",G:");
+      bluetooth.println(currentGesture);
+      Serial.println("✓ Status sent to app");
+    }
+    // أمر تشغيل LEDs
+    else if (command == "LED_ON") {
+      digitalWrite(redLED, HIGH);
+      digitalWrite(greenLED, HIGH);
+      bluetooth.println("ACK:LED_ON");
+      Serial.println("💡 LEDs turned ON");
+    }
+    // أمر إطفاء LEDs
+    else if (command == "LED_OFF") {
+      digitalWrite(redLED, LOW);
+      digitalWrite(yellowLED, LOW);
+      digitalWrite(greenLED, LOW);
+      digitalWrite(blueLED, LOW);
+      bluetooth.println("ACK:LED_OFF");
+      Serial.println("🔴 LEDs turned OFF");
+    }
+    // أمر اختبار البلوتوث
+    else if (command == "PING") {
+      bluetooth.println("PONG");
+      Serial.println("🏓 Ping response sent");
+    }
+    // أمر مش معروف
+    else {
+      bluetooth.print("ERROR:UNKNOWN_COMMAND:");
+      bluetooth.println(command);
+      Serial.println("❌ Unknown command");
+    }
+  }
+}
+
+// ===== Main Loop =====
+void loop() { 
+  // قراءة المسافات من السنسورات
+  distanceLeft = getDistance(trigPinLeft, echoPinLeft); 
+  delay(30); 
+  distanceRight = getDistance(trigPinRight, echoPinRight); 
+  
+  float avgDistance = (distanceLeft + distanceRight) / 2; 
+  
+  // طباعة للـ Serial Monitor
+  Serial.print("📡 Left: "); 
+  Serial.print(distanceLeft, 1); 
+  Serial.print(" cm | Right: "); 
+  Serial.print(distanceRight, 1); 
+  Serial.print(" cm | Avg: ");
+  Serial.print(avgDistance, 1);
+  Serial.print(" cm");
+  
+  // إضافة علامة إذا كان خارج النطاق
+  if (avgDistance > THRESHOLD) {
+    Serial.println(" [OUT OF RANGE]");
+  } else {
+    Serial.println(" [IN RANGE]");
+  }
+  
+  // كشف ومعالجة الإيماءات
+  detectGesture(avgDistance, distanceLeft, distanceRight);
+  
+  // تحديث سطوع LEDs
+  updateLEDs(avgDistance);
+  
+  // معالجة أوامر البلوتوث
+  handleBluetoothCommands();
+  
+  delay(100); 
+}
+
+// ═══════════════════════════════════════════════════════════
+// 📝 ملاحظات مهمة:
+// 
+// 1. البلوتوث HC-05:
+//    - RX → Pin 2 (Arduino)
+//    - TX → Pin 3 (Arduino) + Voltage Divider
+//    - VCC → 5V
+//    - GND → GND
+//
+// 2. Voltage Divider للـ RXD:
+//    Arduino TX (Pin 3) → R1 (1kΩ) → HC-05 RX
+//                              ↓
+//                         R2 (2kΩ) → GND
+//    (لأن HC-05 يعمل على 3.3V والأردوينو 5V)
+//
+// 3. LEDs تم نقلها:
+//    - Red LED: Pin 3 → Pin 4
+//    - باقي LEDs نفسهم (5, 6, 9)
+//
+// 4. معدل البيانات (Baud Rate): 9600 (الافتراضي للـ HC-05)
+//
+// 5. تنسيق البيانات المرسلة:
+//    GESTURE:MOVE_LEFT,DIST:15.3
+//    L:12.5,R:18.3,G:MOVE_LEFT
+//
+// 6. الأوامر المستقبلة من التطبيق:
+//    - STATUS: طلب الحالة الحالية
+//    - LED_ON: تشغيل LEDs
+//    - LED_OFF: إطفاء LEDs
+//    - PING: اختبار الاتصال
+//
+// ═══════════════════════════════════════════════════════════
